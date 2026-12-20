@@ -105,14 +105,17 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {
+    // Display already prints the wrapped error, so return its source here rather than
+    // the wrapped error itself. Otherwise error reporters that walk the source chain
+    // (like anyhow) print the same message twice.
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match *self {
-            Error::GoblinError(ref e) => Some(e),
-            Error::IOError(ref e) => Some(e),
+            Error::GoblinError(ref e) => std::error::Error::source(e),
+            Error::IOError(ref e) => std::error::Error::source(e),
             #[cfg(use_libunwind)]
-            Error::LibunwindError(ref e) => Some(e),
+            Error::LibunwindError(ref e) => std::error::Error::source(e),
             #[cfg(target_os = "linux")]
-            Error::NixError(ref e) => Some(e),
+            Error::NixError(ref e) => std::error::Error::source(e),
             _ => None,
         }
     }
@@ -329,6 +332,16 @@ pub mod tests {
             .copy_struct(&original as *const Aligned as usize)
             .unwrap();
         assert_eq!(original, copy);
+    }
+
+    #[test]
+    fn test_error_source_not_duplicated() {
+        let err = Error::from(std::io::Error::from_raw_os_error(2));
+        let io_message = std::io::Error::from_raw_os_error(2).to_string();
+        assert_eq!(err.to_string(), io_message);
+        // the io error is already part of the Display output, so it shouldn't
+        // show up again as the source
+        assert!(std::error::Error::source(&err).is_none());
     }
 
     #[test]
