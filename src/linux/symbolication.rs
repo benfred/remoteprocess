@@ -34,6 +34,10 @@ impl Symbolicator {
 
     pub fn reload(&mut self) -> Result<(), Error> {
         info!("reloading process binaries");
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_size <= 0 {
+            return Err(Error::Other("Failed to read system page size".to_owned()));
+        }
 
         // Get shared libraries from virtual memory mapped files
         let maps = &proc_maps::get_process_maps(self.pid)?;
@@ -99,30 +103,18 @@ impl Symbolicator {
                 Ok(goblin::Object::Elf(elf)) => {
                     trace!("filename {} elf {:#?}", filename.display(), elf);
 
-                    let program_header = elf
-                        .program_headers
-                        .iter()
-                        .find(|ref header| header.p_type == PT_LOAD && header.p_flags & PF_X != 0);
-
-                    let obj_base = match program_header {
-                        Some(hdr) => {
-                            // Don't panic if v_addr/start is messed up
-                            // (https://github.com/benfred/py-spy/issues/183)
-                            if hdr.p_vaddr > m.start() as u64 {
-                                warn!(
-                                    "Failed to load {} for symbols: v_addr {} is past start {}",
-                                    filename.display(),
-                                    hdr.p_vaddr,
-                                    m.start()
-                                );
-                                continue;
-                            }
-                            m.start() as u64 - hdr.p_vaddr + hdr.p_vaddr % hdr.p_align
-                        }
+                    let obj_base = match mapped_elf_load_bias(
+                        &elf.program_headers,
+                        m.start() as u64,
+                        m.offset as u64,
+                        page_size as u64,
+                    ) {
+                        Some(bias) => bias,
                         None => {
                             warn!(
-                                "Failed to find executable PT_LOAD header in {}",
-                                filename.display()
+                                "Failed to match executable PT_LOAD in {} at map offset 0x{:x}",
+                                filename.display(),
+                                m.offset
                             );
                             continue;
                         }
@@ -207,6 +199,39 @@ impl Symbolicator {
             _ => None,
         }
     }
+}
+
+fn mapped_elf_load_bias(
+    headers: &[ProgramHeader],
+    map_start: u64,
+    map_offset: u64,
+    page_size: u64,
+) -> Option<u64> {
+    if !page_size.is_power_of_two() {
+        return None;
+    }
+    let page = |addr: u64| addr & !(page_size - 1);
+    if page(map_start) != map_start || page(map_offset) != map_offset {
+        return None;
+    }
+    // A binary can have multiple executable segments, and a mapping can
+    // start partway through one. Match the file page before computing the bias.
+    let mut matches = headers.iter().filter(|h| {
+        h.p_type == PT_LOAD
+            && h.p_flags & PF_X != 0
+            && h.p_filesz != 0
+            && h.p_vaddr % page_size == h.p_offset % page_size
+            && map_offset >= page(h.p_offset)
+            && h.p_offset
+                .checked_add(h.p_filesz)
+                .is_some_and(|end| map_offset < end)
+    });
+    let header = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let within_segment = map_offset - page(header.p_offset);
+    map_start.checked_sub(page(header.p_vaddr).checked_add(within_segment)?)
 }
 
 pub struct SymbolData {
@@ -357,5 +382,93 @@ struct BinaryInfo {
 impl BinaryInfo {
     pub fn contains(&self, addr: u64) -> bool {
         addr >= self.address && addr < (self.address + self.size)
+    }
+}
+
+#[cfg(test)]
+mod load_bias_tests {
+    use super::*;
+
+    fn executable(offset: u64, vaddr: u64, size: u64) -> ProgramHeader {
+        ProgramHeader {
+            p_type: PT_LOAD,
+            p_flags: PF_R | PF_X,
+            p_offset: offset,
+            p_vaddr: vaddr,
+            p_filesz: size,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn load_bias_multiple_executable_segments() {
+        let headers = [
+            executable(0x22000, 0x421000, 0xb10b09),
+            executable(0x1196000, 0x1800000, 0x9d5830),
+        ];
+        assert_eq!(
+            mapped_elf_load_bias(&headers, 0x421000, 0x22000, 0x1000),
+            Some(0)
+        );
+        assert_eq!(
+            mapped_elf_load_bias(&headers, 0x1800000, 0x1196000, 0x1000),
+            Some(0)
+        );
+        assert_eq!(
+            mapped_elf_load_bias(&[executable(0, 0x200000, 0x3000)], 0x200000, 0, 0x1000),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn load_bias_pie_mid_segment_and_page_prefix() {
+        let bias = 0x7f0000000000;
+        let headers = [executable(0x2450, 0x4450, 0x9000)];
+        assert_eq!(
+            mapped_elf_load_bias(&headers, bias + 0x4000, 0x2000, 0x1000),
+            Some(bias)
+        );
+        assert_eq!(
+            mapped_elf_load_bias(&headers, bias + 0x8000, 0x6000, 0x1000),
+            Some(bias)
+        );
+        assert_eq!(
+            mapped_elf_load_bias(&headers, bias + 0x8000, 0x6000, 0x10000),
+            None
+        );
+    }
+
+    #[test]
+    fn load_bias_rejects_missing_ambiguous_or_overflowing_mapping() {
+        let first = executable(0x1000, 0x4000, 0x2000);
+        assert_eq!(
+            mapped_elf_load_bias(std::slice::from_ref(&first), 0x4000, 0x3000, 0x1000),
+            None
+        );
+        assert_eq!(
+            mapped_elf_load_bias(
+                &[first.clone(), executable(0x1000, 0x8000, 0x2000)],
+                0x10000,
+                0x1000,
+                0x1000
+            ),
+            None
+        );
+        assert_eq!(
+            mapped_elf_load_bias(
+                &[executable(u64::MAX - 0xfff, 0, 0x2000)],
+                0x10000,
+                u64::MAX - 0xfff,
+                0x1000
+            ),
+            None
+        );
+        let mut non_executable = first.clone();
+        non_executable.p_flags = PF_R;
+        assert_eq!(
+            mapped_elf_load_bias(&[non_executable], 0x4000, 0x1000, 0x1000),
+            None
+        );
+        assert_eq!(mapped_elf_load_bias(&[first], 0, 0x1000, 0), None);
     }
 }
